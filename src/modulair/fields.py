@@ -33,10 +33,12 @@ class FieldSpec:
     enabled: bool = True
     icon: str | None = None
     absent_sentinel: bool = False  # raw <= ABSENT_RAW_THRESHOLD -> None
+    uid_suffix: str | None = None  # overrides field.lower() in the unique_id
 
     @property
     def unique_id(self) -> str:
-        return f"{ENTITY_PREFIX}_{self.group}_{self.field.lower()}"
+        suffix = self.uid_suffix or self.field.lower()
+        return f"{ENTITY_PREFIX}_{self.group}_{suffix}"
 
     @property
     def entity_id(self) -> str:
@@ -91,6 +93,26 @@ def _raw(group: str, field: str, key: str, name: str, **kw: object) -> FieldSpec
 
 
 JOULE_PER_KWH = 3_600_000
+
+# vhp.Failure is a bit field (same meaning in builds 1952, 1953, 2080 and 2088,
+# per gokhan66's firmware analysis on Tweakers, December 2026):
+#   1 sensor pair fault   2 I_CmpOverwrite   4 pump override by heat_demand
+#   8 I_FanOverwrite     16 I_AirflowOverwrite
+#  32 AP2 CV supply too hot   64 AP3 evaporator freezing
+# 128 AP4 35-minute pause after every compressor stop (also after a restart)
+# 256/512/1024/2048 codes 80/81/90/94   4096 pump flow check
+FAILURE_ERROR_BITS = 1 | 256 | 512 | 1024 | 2048 | 4096
+FAILURE_AP2 = 32
+FAILURE_AP3 = 64
+FAILURE_AP4 = 128
+FAILURE_OVERRIDE_BITS = 2 | 8 | 16
+FAILURE_DERIVED = {
+    "Failure_Error": FAILURE_ERROR_BITS,
+    "Failure_AP2": FAILURE_AP2,
+    "Failure_AP3": FAILURE_AP3,
+    "Failure_AP4": FAILURE_AP4,
+    "Failure_Override": FAILURE_OVERRIDE_BITS,
+}
 
 # Derived field in the `device` group: total electricity of the heat pump
 # (compressor, CV pump, fan and the two auxiliary heaters), in joules.
@@ -169,7 +191,39 @@ FIELDS: tuple[FieldSpec, ...] = (
         precision=1,
         icon="mdi:fan",
     ),
-    _flag("vhp", "Failure", "storing", "Storing", "problem"),
+    # The raw bit field, plus one flag per meaning (derived, see _add_derived).
+    # Before 0.3.0 any non-zero value counted as "storing", so the normal AP4
+    # pause after every stop showed up as a fault.
+    _raw(
+        "vhp",
+        "Failure",
+        "storing_bits",
+        "Storingsbits (vhp.Failure)",
+        uid_suffix="failure_bits",
+        icon="mdi:numeric",
+    ),
+    _flag("vhp", "Failure_Error", "storing", "Storing", "problem"),
+    _flag(
+        "vhp", "Failure_AP2", "ap2_aanvoer_te_heet", "AP2 aanvoer te heet", "problem"
+    ),
+    _flag("vhp", "Failure_AP3", "ap3_verdamper_bevriest", "AP3 verdamper", "cold"),
+    _flag(
+        "vhp",
+        "Failure_AP4",
+        "ap4_pauze",
+        "AP4 pauze na stop",
+        None,
+        icon="mdi:timer-sand",
+    ),
+    _flag(
+        "vhp",
+        "Failure_Override",
+        "override_actief",
+        "Override actief",
+        None,
+        diagnostic=True,
+        icon="mdi:hand-back-right",
+    ),
     _flag("vhp", "O_CmpF", "compressor_fout", "Compressor fout", "problem"),
     _flag("vhp", "O_PmpF", "cv_pomp_fout", "CV-pomp fout", "problem"),
     _flag("vhp", "O_FanF", "ventilator_fout", "Ventilator fout", "problem"),
@@ -229,11 +283,17 @@ FIELDS: tuple[FieldSpec, ...] = (
         "Aanvoer setpoint (OpenTherm)",
         enabled=False,
     ),
-    # Not the boiler flame: on build 2080 this is the pump's own OT slave status.
-    # It goes to 1 a few minutes after the compressor starts delivering heat
-    # (checked against the boiler's OTGW on 30-11-2026).
+    # Not the boiler flame: without an OpenTherm boiler this mirrors the
+    # Modul-AIR's own boiler relay (or "flow heater on"), per gokhan66. On our
+    # unit it goes to 1 a few minutes after a start while the real boiler
+    # flame (OTGW) stays off.
     _flag(
-        "opentherm", "D_FlameStatus", "ot_vlam", "WP levert warmte (OpenTherm)", "heat"
+        "opentherm",
+        "D_FlameStatus",
+        "ot_vlam",
+        "Ketelrelais Modul-AIR",
+        None,
+        icon="mdi:water-boiler",
     ),
     _flag(
         "opentherm",
@@ -298,8 +358,10 @@ FIELDS: tuple[FieldSpec, ...] = (
         state_class="total_increasing",
     ),
     # --- device: lifetime energy counters ---------------------------------------
-    # Joules, never reset (not on power loss either). Checked against the
-    # old OT counters: +954 MJ heat and +61 kWh electricity over 8.5 days.
+    # Joules, never reset (not on power loss either); present in 1952 as well.
+    # Heat (Qvhp) is a firmware model (a table on evaporator and supply
+    # temperature), not a measurement, so a COP from it is a model COP. The
+    # electricity side tracks a plug meter within ~4 % (2-9 Dec 2026).
     FieldSpec(
         "device",
         "Qvhp",
@@ -337,6 +399,8 @@ FIELDS: tuple[FieldSpec, ...] = (
     _raw("heat_demand", "O_HD_Out", "warmtevraag_uit", "Warmtevraag uit"),
     _raw("heat_demand", "O_HD_Status", "warmtevraag_status", "Warmtevraag status"),
     # --- power_pulse: pump's own pulse-based meter -----------------------------
+    # S0 input at 52 J per pulse, RAM only (resets on power loss). On our unit
+    # it reads ~33 % above a plug meter, also over whole days, so diagnostic.
     FieldSpec(
         "power_pulse",
         "O_Power",
@@ -345,6 +409,7 @@ FIELDS: tuple[FieldSpec, ...] = (
         unit="W",
         device_class="power",
         state_class="measurement",
+        diagnostic=True,
     ),
     FieldSpec(
         "power_pulse",
@@ -354,6 +419,7 @@ FIELDS: tuple[FieldSpec, ...] = (
         unit="Wh",
         device_class="energy",
         state_class="total_increasing",
+        diagnostic=True,
     ),
     # --- fan_ctrl --------------------------------------------------------------
     # fan_ctrl.O_Speed is left out: it equals vhp.O_FanPwm (423), so it is the
@@ -393,7 +459,32 @@ FIELDS: tuple[FieldSpec, ...] = (
     _raw("thermostat", "State", "thermostaat_status", "Thermostaat status"),
     # --- system_check ----------------------------------------------------------
     _flag("system_check", "D_TooHot", "te_heet", "Te heet", "problem"),
+    # --- memory: settings, read with ^get on a slow schedule (SLOW_FIELDS) ------
+    _raw(
+        "memory",
+        "ControlType",
+        "regeling",
+        "Regeling (0 = OT-thermostaat, 1 = aan/uit-contact)",
+        icon="mdi:thermostat",
+    ),
+    _flag(
+        "memory",
+        "UserVHPOn",
+        "wp_vrijgegeven",
+        "WP vrijgegeven (gebruiker)",
+        None,
+        diagnostic=True,
+    ),
 )
+
+# Settings that change rarely: read one by one with ^get at startup and then
+# every SLOW_INTERVAL seconds, published as the group's state.
+SLOW_INTERVAL = 3600
+SLOW_FIELDS: tuple[tuple[str, str], ...] = (
+    ("memory", "ControlType"),
+    ("memory", "UserVHPOn"),
+)
+SLOW_GROUPS: tuple[str, ...] = tuple(dict.fromkeys(g for g, _ in SLOW_FIELDS))
 
 BY_GROUP: dict[str, dict[str, FieldSpec]] = {}
 for _spec in FIELDS:
@@ -410,15 +501,26 @@ REMOVED: tuple[tuple[str, str], ...] = (
     ("sensor", "cv_modulair_opentherm_d_boilerrunninghour"),
     ("sensor", "cv_modulair_opentherm_d_usedenergywh"),
     ("sensor", "cv_modulair_opentherm_d_generatedeenergymj"),
+    # 0.3.0: the 0/1 "storing" became a bit field plus derived flags.
+    ("binary_sensor", "cv_modulair_vhp_failure"),
 )
 
 
 def _add_derived(group: str, raw: dict[str, Value]) -> dict[str, Value]:
-    if group != "device":
-        return raw
-    parts = [raw.get(name) for name in E_TOTAL_PARTS]
-    if all(isinstance(p, int) for p in parts):
-        return {**raw, E_TOTAL: sum(parts)}  # type: ignore[arg-type]
+    if group == "device":
+        parts = [raw.get(name) for name in E_TOTAL_PARTS]
+        if all(isinstance(p, int) for p in parts):
+            return {**raw, E_TOTAL: sum(parts)}  # type: ignore[arg-type]
+    if group == "vhp":
+        bits = raw.get("Failure")
+        if isinstance(bits, int):
+            return {
+                **raw,
+                **{
+                    name: int(bool(bits & mask))
+                    for name, mask in FAILURE_DERIVED.items()
+                },
+            }
     return raw
 
 

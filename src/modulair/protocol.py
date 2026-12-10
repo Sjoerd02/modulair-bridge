@@ -6,6 +6,9 @@ The pump answers plain-text commands on its USB CDC-ACM service port:
     ^csv values <group>   ->  ^<uid>;v1;v2;...
     ^get <group>.<Field>  ->  ^get <group>.<Field>=<value>
 
+A rejected command is answered with a line starting with "?", for example
+"?[L22:E21]" for an unknown field; such a line never contains "error".
+
 Everything here raises ProtocolError on malformed input instead of guessing,
 so the caller can discard the reply (and re-fetch the header) rather than
 publish values under the wrong field names.
@@ -46,8 +49,30 @@ _GROUP_RE = re.compile(r"^[a-z_]+$")
 _FIELD_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
+# Read-only commands this bridge may send. Everything else is refused before
+# it reaches the pump: ^set has no range checks, and several other commands
+# (^sys reset, ^memory, ^rtc, ^sup, ^SDP, ...) change or wipe the device.
+_ALLOWED_COMMANDS = (
+    re.compile(r"^\^csv (header|values) [a-z_]+$"),
+    re.compile(r"^\^get [a-z_]+\.[A-Za-z0-9_]+$"),
+    re.compile(r"^\^sys buildid$"),
+)
+
+
 class ProtocolError(ValueError):
     """A reply does not have the expected shape."""
+
+
+class PumpError(ProtocolError):
+    """The pump rejected the command (a reply line starting with "?")."""
+
+
+def is_allowed_command(command: str) -> bool:
+    return any(rx.fullmatch(command) for rx in _ALLOWED_COMMANDS)
+
+
+def is_error_line(line: str) -> bool:
+    return line.strip().startswith("?")
 
 
 def header_command(group: str) -> str:

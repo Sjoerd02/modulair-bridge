@@ -10,7 +10,7 @@ from typing import Any, Protocol
 
 from .config import Config
 from .discovery import build_discovery
-from .fields import convert_group
+from .fields import SLOW_FIELDS, SLOW_INTERVAL, convert_group
 from .link import LinkError, PumpLink, QueryTimeout
 from .protocol import ALL_GROUPS, ProtocolError
 
@@ -40,6 +40,8 @@ class Bridge:
         self.headers: dict[str, tuple[str, ...]] = {}
         self.failed_rounds = 0
         self._open_failures = 0
+        self.build: int | None = None
+        self._slow_due: float | None = None  # None: read at the next round
 
     @property
     def expire_after(self) -> int:
@@ -49,15 +51,7 @@ class Bridge:
         # First remove obsolete entities, then retain the clean payload (the
         # publisher queues both until the broker is reachable).
         for include_removed in (True, False):
-            self.pub.set_discovery(
-                build_discovery(
-                    self.cfg.base_topic,
-                    self.cfg.node_id,
-                    self.cfg.groups,
-                    self.expire_after,
-                    include_removed=include_removed,
-                )
-            )
+            self._publish_discovery(include_removed=include_removed)
         while not stop.is_set():
             started = self.clock()
             delay = self.step()
@@ -65,6 +59,19 @@ class Bridge:
                 delay = max(0.0, self.cfg.poll_interval - (self.clock() - started))
             stop.wait(delay)
         self.link.close()
+
+    def _publish_discovery(self, include_removed: bool = False) -> None:
+        device_info = {"sw_version": f"build {self.build}"} if self.build else None
+        self.pub.set_discovery(
+            build_discovery(
+                self.cfg.base_topic,
+                self.cfg.node_id,
+                self.cfg.groups,
+                self.expire_after,
+                device_info=device_info,
+                include_removed=include_removed,
+            )
+        )
 
     def step(self) -> float | None:
         """One iteration. Returns a delay override (backoff) or None."""
@@ -118,7 +125,35 @@ class Bridge:
                 continue
             self.pub.publish_state(group, convert_group(group, raw))
             ok += 1
+            if group == "device":
+                self._note_build(raw.get("Build"))
+        if ok:
+            self._poll_slow()
         return ok
+
+    def _note_build(self, build: object) -> None:
+        """Show the pump firmware build as the device's sw_version."""
+        if isinstance(build, int) and build != self.build:
+            log.info("pump firmware build %s", build)
+            self.build = build
+            self._publish_discovery()
+
+    def _poll_slow(self) -> None:
+        """Read the rarely changing settings (SLOW_FIELDS) with ^get."""
+        now = self.clock()
+        if self._slow_due is not None and now < self._slow_due:
+            return
+        self._slow_due = now + SLOW_INTERVAL
+        values: dict[str, dict[str, Any]] = {}
+        for group, field in SLOW_FIELDS:
+            try:
+                raw = self.link.read_field(group, field)
+            except (ProtocolError, QueryTimeout) as exc:
+                log.warning("%s.%s: %s", group, field, exc)
+                continue
+            values.setdefault(group, {})[field] = raw
+        for group, raw in values.items():
+            self.pub.publish_state(group, convert_group(group, raw))
 
 
 def dump_all(link: PumpLink) -> dict[str, Any]:

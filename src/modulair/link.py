@@ -106,9 +106,10 @@ class PumpLink:
 
     def query(self, command: str, accept: Callable[[str], bool]) -> str:
         """Send one command and return the first reply line that `accept`s."""
-        if command.lstrip().startswith("^set"):
-            # Hard guard: this daemon is read-only by design.
-            raise ValueError("write commands are not allowed")
+        if not protocol.is_allowed_command(command):
+            # Hard guard: this daemon is read-only by design, so only a short
+            # allowlist of read commands may reach the pump.
+            raise ValueError(f"command not allowed: {command!r}")
         ser = self._require()
         self._discard_input()
         try:
@@ -125,6 +126,8 @@ class PumpLink:
                 continue
             if accept(line):
                 return line
+            if protocol.is_error_line(line):
+                raise protocol.PumpError(f"pump rejected {command!r}: {line.strip()!r}")
             log.debug("skipping unrelated line for %r: %.80r", command, line)
         raise QueryTimeout(f"no reply to {command!r} within {self.timeout}s")
 

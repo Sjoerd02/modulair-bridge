@@ -71,11 +71,34 @@ def test_query_on_closed_link(make_link):
         link.read_header("vhp")
 
 
-def test_set_commands_are_refused(make_link):
+@pytest.mark.parametrize(
+    "command",
+    [
+        "^set vhp.I_AirflowSetpoint=100",
+        "^sys reset",
+        "^sys factoryreset",
+        "^memory save",
+        "^rtc date",
+        "^SDP",
+        "^errorlog clear",
+        "^csv values vhp\n^set vhp.X=1",
+        "^get vhp.O_CmpEnable=1",
+    ],
+)
+def test_only_allowlisted_commands_reach_the_pump(make_link, command):
     link, ser = make_link({})
-    with pytest.raises(ValueError):
-        link.query("^set vhp.I_AirflowSetpoint=100", lambda _: True)
+    with pytest.raises(ValueError, match="not allowed"):
+        link.query(command, lambda _: True)
     assert ser.written == []
+
+
+def test_error_reply_fails_fast(make_link):
+    from modulair.protocol import PumpError
+
+    link, ser = make_link({"^get memory.DHWMode": b"?[L22:E21]\r\n"})
+    with pytest.raises(PumpError, match="L22:E21"):
+        link.read_field("memory", "DHWMode")
+    assert ser.written == ["^get memory.DHWMode"]
 
 
 def test_garbage_without_newline_is_bounded(make_link):

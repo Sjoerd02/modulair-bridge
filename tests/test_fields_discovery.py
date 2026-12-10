@@ -41,9 +41,11 @@ def test_every_spec_matches_a_real_field(lines):
 def test_removed_fields_are_gone_in_fw2080(lines):
     for platform, unique_id in REMOVED:
         group = unique_id.split("_")[2]
+        assert platform in ("sensor", "binary_sensor")
+        if group != "opentherm":
+            continue  # replaced by new entities, not dropped by the firmware
         fields = {f.lower() for f in _parsed(lines, group, "fw2080")}
         assert unique_id.split(f"{group}_", 1)[1] not in fields
-        assert platform in ("sensor", "binary_sensor")
     assert not {s.unique_id for s in FIELDS} & {u for _, u in REMOVED}
 
 
@@ -110,6 +112,41 @@ def test_discovery_removal_stubs():
 
 def test_discovery_only_for_polled_groups():
     payload = build_discovery("modulair", "cv_modulair", ("vhp",), 120)
+    # The slow settings group is always included (read with ^get).
     assert {c["state_topic"] for c in payload["components"].values()} == {
-        "modulair/vhp/state"
+        "modulair/vhp/state",
+        "modulair/memory/state",
     }
+
+
+def test_failure_bit_field_flags():
+    out = convert_group("vhp", {"Failure": 128 + 16})
+    assert out["Failure"] == 144  # raw bit field kept
+    assert out["Failure_AP4"] == 1
+    assert out["Failure_Override"] == 1
+    assert out["Failure_Error"] == 0  # the pause is not a fault
+    assert out["Failure_AP2"] == out["Failure_AP3"] == 0
+    out = convert_group("vhp", {"Failure": 1 + 512})
+    assert out["Failure_Error"] == 1 and out["Failure_AP4"] == 0
+    assert convert_group("vhp", {"Failure": 0})["Failure_Error"] == 0
+
+
+def test_failure_entities_in_discovery():
+    comps = build_discovery("modulair", "cv_modulair", ("vhp",), 120)["components"]
+    storing = comps["cv_modulair_vhp_failure_error"]
+    assert storing["p"] == "binary_sensor"
+    assert storing["default_entity_id"] == "binary_sensor.cv_modulair_storing"
+    assert "Failure_Error" in storing["value_template"]
+    bits = comps["cv_modulair_vhp_failure_bits"]
+    assert bits["p"] == "sensor" and bits["entity_category"] == "diagnostic"
+    assert comps["cv_modulair_vhp_failure_ap4"]["default_entity_id"] == (
+        "binary_sensor.cv_modulair_ap4_pauze"
+    )
+    # The old 0/1 entity is removed at startup.
+    assert "cv_modulair_vhp_failure" not in comps
+
+
+def test_slow_settings_expire_late():
+    comps = build_discovery("modulair", "cv_modulair", ("vhp",), 120)["components"]
+    assert comps["cv_modulair_memory_controltype"]["expire_after"] >= 3 * 3600
+    assert comps["cv_modulair_vhp_d_evap"]["expire_after"] == 120

@@ -87,3 +87,17 @@ def test_commands_are_read_only_and_validated():
         protocol.get_command("vhp", "X=1")
     with pytest.raises(ValueError):
         protocol.header_command("vhp; ^set")
+
+
+def test_command_allowlist():
+    ok = ["^csv header vhp", "^csv values heat_demand", "^get memory.ControlType"]
+    ok.append("^sys buildid")
+    for cmd in ok:
+        assert protocol.is_allowed_command(cmd), cmd
+    for cmd in ["^set vhp.X=1", "^sys reset", "^csv header vhp\n", "^usb reset"]:
+        assert not protocol.is_allowed_command(cmd), cmd
+
+
+def test_error_lines():
+    assert protocol.is_error_line("?[L22:E21]\r\n")
+    assert not protocol.is_error_line("^UID;A")

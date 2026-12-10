@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import __version__
-from .fields import FIELDS, REMOVED, FieldSpec
+from .fields import FIELDS, REMOVED, SLOW_GROUPS, SLOW_INTERVAL, FieldSpec
 
 
 def state_topic(base: str, group: str) -> str:
@@ -29,7 +29,12 @@ def _component(spec: FieldSpec, base: str, expire_after: int) -> dict[str, Any]:
         "state_topic": state_topic(base, spec.group),
         # JSON null renders as "None", which HA maps to unknown.
         "value_template": f"{{{{ value_json.get('{spec.field}') }}}}",
-        "expire_after": expire_after,
+        # Settings are only re-read every SLOW_INTERVAL, so they may age longer.
+        "expire_after": (
+            max(expire_after, 3 * SLOW_INTERVAL)
+            if spec.group in SLOW_GROUPS
+            else expire_after
+        ),
     }
     if spec.platform == "binary_sensor":
         comp["payload_on"] = "1"
@@ -73,7 +78,7 @@ def build_discovery(
         {
             spec.unique_id: _component(spec, base, expire_after)
             for spec in FIELDS
-            if spec.group in groups
+            if spec.group in groups or spec.group in SLOW_GROUPS
         }
     )
     device: dict[str, Any] = {

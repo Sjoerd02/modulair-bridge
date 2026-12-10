@@ -170,3 +170,29 @@ def test_config_errors(env):
 def test_expire_after_scales_with_interval():
     bridge, _, _ = _bridge({}, cfg=replace(CFG, poll_interval=60))
     assert bridge.expire_after == 240
+
+
+def test_slow_settings_are_read_once_per_interval(lines):
+    replies = _replies(lines, "vhp", "power_pulse")
+    replies["^get memory.ControlType"] = b"^get memory.ControlType=0\n"
+    replies["^get memory.UserVHPOn"] = b"^get memory.UserVHPOn=1\n"
+    bridge, ser, pub = _bridge(replies)
+    bridge.step()
+    assert ("memory", {"ControlType": 0, "UserVHPOn": 1}) in pub.states
+    ser.written.clear()
+    bridge.step()  # within the hour: no ^get
+    assert not any(c.startswith("^get") for c in ser.written)
+
+
+def test_pump_build_becomes_sw_version(lines):
+    cfg = replace(CFG, groups=("vhp", "device"))
+    replies = _replies(lines, "vhp")
+    replies["^csv header device"] = lines["fw2080_device_header"].encode() + b"\n"
+    replies["^csv values device"] = lines["fw2080_device_values"].encode() + b"\n"
+    bridge, _ser, pub = _bridge(replies, cfg=cfg)
+    bridge.step()
+    assert bridge.build == 2080
+    assert pub.discovery["device"]["sw_version"] == "build 2080"
+    published = len(pub.discoveries)
+    bridge.step()  # same build: no new discovery
+    assert len(pub.discoveries) == published
