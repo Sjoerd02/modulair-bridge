@@ -42,6 +42,7 @@ class Bridge:
         self._open_failures = 0
         self.build: int | None = None
         self._slow_due: float | None = None  # None: read at the next round
+        self._slow_values: dict[str, dict[str, Any]] = {}
 
     @property
     def expire_after(self) -> int:
@@ -139,20 +140,24 @@ class Bridge:
             self._publish_discovery()
 
     def _poll_slow(self) -> None:
-        """Read the rarely changing settings (SLOW_FIELDS) with ^get."""
+        """Read the rarely changing settings (SLOW_FIELDS) with ^get.
+
+        The pump is asked once per SLOW_INTERVAL, but the last values are
+        published every round: state messages are QoS 0 and not retained, so a
+        single publish (e.g. at startup, before the broker connection or the
+        discovered entity exists) could otherwise be lost for an hour.
+        """
         now = self.clock()
-        if self._slow_due is not None and now < self._slow_due:
-            return
-        self._slow_due = now + SLOW_INTERVAL
-        values: dict[str, dict[str, Any]] = {}
-        for group, field in SLOW_FIELDS:
-            try:
-                raw = self.link.read_field(group, field)
-            except (ProtocolError, QueryTimeout) as exc:
-                log.warning("%s.%s: %s", group, field, exc)
-                continue
-            values.setdefault(group, {})[field] = raw
-        for group, raw in values.items():
+        if self._slow_due is None or now >= self._slow_due:
+            self._slow_due = now + SLOW_INTERVAL
+            for group, field in SLOW_FIELDS:
+                try:
+                    raw = self.link.read_field(group, field)
+                except (ProtocolError, QueryTimeout) as exc:
+                    log.warning("%s.%s: %s", group, field, exc)
+                    continue
+                self._slow_values.setdefault(group, {})[field] = raw
+        for group, raw in self._slow_values.items():
             self.pub.publish_state(group, convert_group(group, raw))
 
 

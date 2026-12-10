@@ -180,8 +180,10 @@ def test_slow_settings_are_read_once_per_interval(lines):
     bridge.step()
     assert ("memory", {"ControlType": 0, "UserVHPOn": 1}) in pub.states
     ser.written.clear()
-    bridge.step()  # within the hour: no ^get
+    pub.states.clear()
+    bridge.step()  # within the hour: no ^get, but the values are re-published
     assert not any(c.startswith("^get") for c in ser.written)
+    assert ("memory", {"ControlType": 0, "UserVHPOn": 1}) in pub.states
 
 
 def test_pump_build_becomes_sw_version(lines):
